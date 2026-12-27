@@ -17,10 +17,12 @@ const ACCEL = 5.2, BRAKE = 13, DRAG = .55, LOT_TOP = 24, REVERSE_TOP = 5, WHEELB
 const HANDOFF_KMH = 70;
 
 const DOORS = {
-    svj: `scissor`, revuelto: `scissor`, veneno: `scissor`, jesko: `scissor`,
+    svj: `scissor`, revuelto: `scissor`, veneno: `scissor`, jesko: `helix`,
     laferrari: `butterfly`, valhalla: `butterfly`, tourbillon: `butterfly`, "utopia-roadster": `butterfly`,
     huayra: `gull`, valkyrie: `gull`
 };
+// Per-car corrections to the door search, only where a model needs them.
+const DOOR_TUNE = {};
 // Where the start button sits, as an offset from the driver's eyes.
 const START_SPOTS = {
     console: [.36, -.42, -.5], consoleLow: [.37, -.5, -.36], wheel: [-.07, -.33, -.4], wheelRight: [.08, -.33, -.4], dash: [.25, -.3, -.56]
@@ -228,6 +230,142 @@ function scanCar(s3, eye, dims, kind, spot) {
     return { parts, point, normal, jamb: { ...jamb, NB, low, high, inner } };
 }
 
+// ---------------------------------------------------------------------------
+// The real door: car models are built from separate shells (door skin, door
+// card, side glass, mirror, handle), with a true gap along the shut line. The
+// shell a ray from outside hits at the driver's door is the door skin; every
+// other shell that fits inside its outline belongs to the door too. Nothing is
+// sliced, so the cut is exactly the car's own shut line.
+// ---------------------------------------------------------------------------
+function findDoorParts(s3, eye, dims, kind, tune = {}) {
+    const car = s3.player;
+    car.updateMatrixWorld(true);
+    const inv = new M4().copy(car.matrixWorld).invert(), m = new M4, v = new V3, box = new Box3;
+    const skip = new Set;
+    for (const w of s3.playerWheels) w.mesh.traverse(o => skip.add(o));
+    s3.steeringWheel?.traverse(o => skip.add(o));
+    const zLo = eye[2] - 1.9, zHi = eye[2] + 1.7;
+    const items = [];
+    car.traverse(obj => {
+        if (!obj.isMesh || obj.isInstancedMesh || obj.isSkinnedMesh || skip.has(obj) || Array.isArray(obj.material) || (!obj.visible && !obj.userData.cabinOnly) || !obj.geometry?.attributes?.position) return;
+        if (!obj.material?.isMeshStandardMaterial || obj.material.depthWrite === false && !obj.material.transparent) return;
+        const geo = obj.geometry;
+        if (!geo.boundingBox) geo.computeBoundingBox();
+        box.copy(geo.boundingBox).applyMatrix4(m.multiplyMatrices(inv, obj.matrixWorld));
+        if (box.min.x > -.2 || box.max.z < zLo || box.min.z > zHi || box.max.y < .05) return;
+        items.push({ mesh: obj });
+    });
+    // Rays from outside, level with the door skin below the mirror.
+    const low = eye[1] - .28;
+    const rays = [];
+    for (const ty of tune.rayY ?? [.25, .5, .75]) for (const dz of tune.rayZ ?? [-.2, .08, .32]) rays.push({ y: lerp(dims.sill + .1, low, ty), z: eye[2] + dz, x: Infinity, item: null, root: -1 });
+    for (const item of items) {
+        const mesh = item.mesh, geo = mesh.geometry, pos = geo.attributes.position, n = pos.count;
+        m.multiplyMatrices(inv, mesh.matrixWorld);
+        const local = item.local = new Float32Array(n * 3);
+        const weld = new Int32Array(n), seen = new Map;
+        for (let i = 0; i < n; i++) {
+            v.fromBufferAttribute(pos, i).applyMatrix4(m), local[i * 3] = v.x, local[i * 3 + 1] = v.y, local[i * 3 + 2] = v.z;
+            const key = ((Math.round(v.x * 4000) + 32768) * 65536 + Math.round(v.y * 4000) + 32768) * 65536 + Math.round(v.z * 4000) + 32768;
+            let id = seen.get(key);
+            if (id === undefined) seen.set(key, id = i);
+            weld[i] = id;
+        }
+        const parent = new Int32Array(n);
+        for (let i = 0; i < n; i++) parent[i] = i;
+        const find = i => { while (parent[i] !== i) parent[i] = parent[parent[i]], i = parent[i]; return i; };
+        const idx = item.idx = geo.index?.array, tris = item.tris = (idx ? idx.length : n) / 3 | 0;
+        for (let t = 0; t < tris; t++) {
+            const a = find(weld[idx ? idx[t * 3] : t * 3]), b = find(weld[idx ? idx[t * 3 + 1] : t * 3 + 1]), c = find(weld[idx ? idx[t * 3 + 2] : t * 3 + 2]);
+            if (a !== b) parent[b] = a;
+            if (a !== c) parent[find(c)] = a;
+        }
+        const root = item.root = new Int32Array(n);
+        for (let i = 0; i < n; i++) root[i] = find(weld[i]);
+        const mat = mesh.material;
+        item.clear = mat.transparent || mat.transmission > 0 || mat.opacity < 1;
+        if (item.clear) continue;
+        for (let t = 0; t < tris; t++) {
+            const i0 = (idx ? idx[t * 3] : t * 3) * 3, i1 = (idx ? idx[t * 3 + 1] : t * 3 + 1) * 3, i2 = (idx ? idx[t * 3 + 2] : t * 3 + 2) * 3;
+            const ay = local[i0 + 1], az = local[i0 + 2], by = local[i1 + 1], bz = local[i1 + 2], cy = local[i2 + 1], cz = local[i2 + 2];
+            for (const ray of rays) {
+                if ((ay > ray.y && by > ray.y && cy > ray.y) || (ay < ray.y && by < ray.y && cy < ray.y) || (az > ray.z && bz > ray.z && cz > ray.z) || (az < ray.z && bz < ray.z && cz < ray.z)) continue;
+                const d = (by - cy) * (az - cz) + (cz - bz) * (ay - cy);
+                if (Math.abs(d) < 1e-12) continue;
+                const u = ((by - cy) * (ray.z - cz) + (cz - bz) * (ray.y - cy)) / d, w = ((cy - ay) * (ray.z - cz) + (az - cz) * (ray.y - cy)) / d;
+                if (u < 0 || w < 0 || u + w > 1) continue;
+                const x = u * local[i0] + w * local[i1] + (1 - u - w) * local[i2];
+                if (x < ray.x) ray.x = x, ray.item = item, ray.root = root[idx ? idx[t * 3] : t * 3];
+            }
+        }
+    }
+    // Outline of each shell that was hit; the ones shaped like a door are the skin.
+    const env = { zmin: Infinity, zmax: -Infinity, ymin: Infinity, ymax: -Infinity, xmin: Infinity, xmax: -Infinity };
+    const skins = [], NY = 64, y0 = 0, dy = .04, profile = new Float32Array(NY).fill(-Infinity);
+    for (const ray of rays) {
+        if (!ray.item || ray.x > -.3 || skins.some(s => s.item === ray.item && s.root === ray.root)) continue;
+        const { local, root } = ray.item, b = { zmin: Infinity, zmax: -Infinity, ymin: Infinity, ymax: -Infinity, xmin: Infinity, xmax: -Infinity };
+        for (let i = 0; i < root.length; i++) if (root[i] === ray.root) {
+            const x = local[i * 3], y = local[i * 3 + 1], z = local[i * 3 + 2];
+            b.xmin = Math.min(b.xmin, x), b.xmax = Math.max(b.xmax, x), b.ymin = Math.min(b.ymin, y), b.ymax = Math.max(b.ymax, y), b.zmin = Math.min(b.zmin, z), b.zmax = Math.max(b.zmax, z);
+        }
+        const len = b.zmax - b.zmin;
+        if (len < (tune.minLen ?? .6) || len > (tune.maxLen ?? 2.1) || b.xmax > (kind === `gull` ? .05 : -.2) || b.ymax - b.ymin < .22) continue;
+        skins.push({ item: ray.item, root: ray.root, b });
+    }
+    if (!skins.length) return null;
+    // Keep the shells that overlap the longest one; a short trim strip alone is not a door.
+    skins.sort((a, b) => (b.b.zmax - b.b.zmin) - (a.b.zmax - a.b.zmin));
+    for (const s of skins) {
+        const { local, root } = s.item;
+        for (const k in env) env[k] = k.endsWith(`min`) ? Math.min(env[k], s.b[k]) : Math.max(env[k], s.b[k]);
+        for (let i = 0; i < root.length; i++) if (root[i] === s.root) {
+            const bin = clamp(Math.round((local[i * 3 + 1] - y0) / dy), 0, NY - 1);
+            profile[bin] = Math.max(profile[bin], local[i * 3]);
+        }
+    }
+    const depth = tune.depth ?? .3, pad = tune.pad ?? .1, top = tune.top ?? .45;
+    const limit = y => {
+        const bin = clamp(Math.round((y - y0) / dy), 0, NY - 1);
+        const base = -lerp(dims.body - depth, top, clamp((y - low) / Math.max(.1, dims.height - low), 0, 1));
+        return Math.max(profile[bin] + .015, base);
+    };
+    const zA = env.zmin - (tune.padFront ?? pad), zB = env.zmax + (tune.padRear ?? pad), yA = env.ymin - (tune.padLow ?? .04), yB = tune.roof ?? Infinity;
+    const parts = [];
+    let outer = -Infinity;
+    for (const item of items) {
+        const { mesh, local, root, idx, tris } = item, n = root.length;
+        const bad = new Uint8Array(n);
+        for (let i = 0; i < n; i++) {
+            const x = local[i * 3], y = local[i * 3 + 1], z = local[i * 3 + 2];
+            bad[root[i]] |= (z < zA || z > zB ? 1 : 0) | (y < yA || y > yB ? 2 : 0) | (x > limit(y) ? 4 : 0);
+        }
+        const door = [], rest = [];
+        for (let t = 0; t < tris; t++) {
+            const i0 = idx ? idx[t * 3] : t * 3, i1 = idx ? idx[t * 3 + 1] : t * 3 + 1, i2 = idx ? idx[t * 3 + 2] : t * 3 + 2;
+            (bad[root[i0]] ? rest : door).push(i0, i1, i2);
+        }
+        if (door.length) parts.push({ mesh, door, rest, attrs: null });
+        if (tune.debug) {
+            const boxes = new Map;
+            for (let i = 0; i < n; i++) if (bad[root[i]] === 1) {
+                let b = boxes.get(root[i]);
+                if (!b) boxes.set(root[i], b = [9, 9, 9, -9, -9, -9, 0]);
+                for (let k = 0; k < 3; k++) b[k] = Math.min(b[k], local[i * 3 + k]), b[k + 3] = Math.max(b[k + 3], local[i * 3 + k]);
+                b[6]++;
+            }
+            for (const b of boxes.values()) if (b[5] > env.zmin + .2 && b[2] < env.zmax - .2) (tune.debug.strips ??= []).push([mesh.name.slice(-28), ...b.map(x => Math.round(x * 100) / 100)]);
+        }
+    }
+    // Outer face of the skin at its leading edge: where the hinge sits.
+    for (const s of skins) {
+        const { local, root } = s.item;
+        for (let i = 0; i < root.length; i++) if (root[i] === s.root && local[i * 3 + 2] < env.zmin + .12) outer = Math.max(outer, -local[i * 3]);
+    }
+    env.hingeX = -(outer > 0 ? outer : dims.body) + .03;
+    return { parts, env, skins: skins.length };
+}
+
 function subGeometry(source, indices, attrs) {
     const geo = new BufGeo;
     for (const name in source.attributes) geo.setAttribute(name, attrs?.[name] ?? source.attributes[name]);
@@ -237,11 +375,18 @@ function subGeometry(source, indices, attrs) {
     return geo;
 }
 
-function buildDoor(s3, parts, dims, kind, eye, jamb) {
+function buildDoor(s3, parts, dims, kind, eye, jamb, env) {
     const car = s3.player, pivot = new Group;
     pivot.name = `driver-door`;
     const hingeZ = dims.doorFront + .04;
-    if (kind === `gull`) pivot.position.set(-.3, dims.height - .08, (dims.doorFront + dims.doorRear) / 2);
+    if (env) {
+        const h = env.ymax - env.ymin;
+        if (kind === `gull`) pivot.position.set(Math.min(-.12, env.xmax - .03), env.ymax - .03, (env.zmin + env.zmax) / 2);
+        else if (kind === `scissor` || kind === `helix`) pivot.position.set(env.hingeX + .05, env.ymin + h * .42, env.zmin + .08);
+        else if (kind === `butterfly`) pivot.position.set(env.hingeX + .22, Math.min(env.ymax - .1, eye[1] + .02), env.zmin + .12);
+        else pivot.position.set(env.hingeX, env.ymin + h * .5, env.zmin + .03);
+    }
+    else if (kind === `gull`) pivot.position.set(-.3, dims.height - .08, (dims.doorFront + dims.doorRear) / 2);
     else if (kind === `scissor`) pivot.position.set(-(dims.body - .12), .62, hingeZ);
     else if (kind === `butterfly`) pivot.position.set(-(dims.body - .3), eye[1] - .05, hingeZ + .1);
     else pivot.position.set(-(dims.body - .06), .6, hingeZ);
@@ -251,12 +396,14 @@ function buildDoor(s3, parts, dims, kind, eye, jamb) {
         const original = mesh.geometry;
         const leaf = new Mesh(subGeometry(original, door, attrs), mesh.material);
         leaf.name = mesh.name + `:door`, leaf.castShadow = mesh.castShadow, leaf.receiveShadow = mesh.receiveShadow, leaf.userData.noDamage = true;
+        if (mesh.userData.cabinOnly) leaf.userData.cabinOnly = true, leaf.visible = mesh.visible, s3.cabinOnly?.push(leaf);
         leaf.position.copy(mesh.position), leaf.quaternion.copy(mesh.quaternion), leaf.scale.copy(mesh.scale);
         mesh.parent.add(leaf), leaf.updateMatrixWorld(true), pivot.attach(leaf);
         mesh.geometry = subGeometry(original, rest, attrs);
         restore.push({ mesh, original, leaf });
     }
-    const open = { swing: [0, -1.12, 0], scissor: [-1.08, -.14, 0], butterfly: [-.85, -.5, -.2], gull: [0, 0, -1.2] }[kind];
+    const open = { swing: [0, -1.12, 0], scissor: [-1.08, -.14, 0], butterfly: [-.85, -.5, -.2], gull: [0, 0, -1.2], helix: [-1.5, 0, 0] }[kind];
+    const homeX = pivot.position.x;
     // Dark panels on the three cut faces (hinge post, lock post and sill), so the
     // open doorway shows a door frame instead of the hollow inside of the body.
     let caps = null;
@@ -313,10 +460,21 @@ function buildDoor(s3, parts, dims, kind, eye, jamb) {
     };
     return {
         pivot, amount: 0,
-        set(t) { this.amount = t; const k = ease(t); pivot.rotation.set(open[0] * k, open[1] * k, open[2] * k); setBoth(t > 0); },
+        set(t) {
+            this.amount = t;
+            const k = ease(t);
+            // Koenigsegg: the door first moves straight out, then swings up and forward.
+            if (kind === `helix`) { const out = ease(clamp(t / .45, 0, 1)), turn = ease(clamp((t - .2) / .8, 0, 1)); pivot.position.x = homeX - .24 * out, pivot.rotation.set(open[0] * turn, 0, 0); }
+            else pivot.rotation.set(open[0] * k, open[1] * k, open[2] * k);
+            setBoth(t > 0);
+        },
         // Puts the model back exactly as it was loaded.
         dispose() {
-            for (const { mesh, original, leaf } of restore) mesh.geometry.dispose(), mesh.geometry = original, leaf.geometry.dispose();
+            for (const { mesh, original, leaf } of restore) {
+                mesh.geometry.dispose(), mesh.geometry = original, leaf.geometry.dispose();
+                const at = s3.cabinOnly?.indexOf(leaf) ?? -1;
+                if (at >= 0) s3.cabinOnly.splice(at, 1);
+            }
             setBoth(false);
             if (caps) caps.geometry.dispose(), caps.material.dispose(), caps.removeFromParent();
             pivot.removeFromParent();
@@ -483,6 +641,7 @@ function buildFlipCover(s3, eye, skip, fallback) {
         car.add(pivot), car.updateMatrixWorld(true);
         const leaf = new Mesh(subGeometry(geo, lid), mesh.material);
         leaf.name = `start-cover:lid`, leaf.userData.noDamage = true;
+        if (mesh.userData.cabinOnly) leaf.userData.cabinOnly = true, leaf.visible = mesh.visible, s3.cabinOnly?.push(leaf);
         leaf.position.copy(mesh.position), leaf.quaternion.copy(mesh.quaternion), leaf.scale.copy(mesh.scale);
         mesh.parent.add(leaf), leaf.updateMatrixWorld(true), pivot.attach(leaf);
         mesh.geometry = subGeometry(geo, rest);
@@ -634,7 +793,9 @@ export async function runLobby({ scene: s3, audio, surface, car: carKey, eyes, l
     const off = START_SPOTS[START_KIND[carKey] ?? `console`];
     const spot = [eye[0] + off[0], eye[1] + off[1], eye[2] + off[2]];
     const scan = scanCar(s3, eye, dims, kind, spot);
-    const door = buildDoor(s3, scan.parts, dims, kind, eye, scan.jamb);
+    const found = findDoorParts(s3, eye, dims, kind, { ...DOOR_TUNE[carKey], ...(window.__doorDebug ? { debug: window.__doorDebug } : null) });
+    if (found) dims.doorFront = found.env.zmin, dims.doorRear = found.env.zmax;
+    const door = buildDoor(s3, found?.parts ?? scan.parts, dims, kind, eye, found ? null : scan.jamb, found?.env);
     const buttonStyle = BUTTON_STYLE[carKey] ?? (FLIP.has(carKey) ? `lambo` : `plain`);
     const skipParts = new Set;
     for (const w of s3.playerWheels) w.mesh.traverse(o => skipParts.add(o));
@@ -1106,7 +1267,7 @@ export async function runLobby({ scene: s3, audio, surface, car: carKey, eyes, l
         resolve({ speed: started ? HANDOFF_KMH : 0, gas: started && input.gas, view: started ? state.view : null });
     }
 
-    if (/^(localhost|127\.0\.0\.1)$/.test(location.hostname)) window.__lobby = { get braking() { return braking; }, s3, car, cover, button, liftLid, state, look, dims, scan, eye, finish, setDoor, enter, start, input, keys };
+    if (/^(localhost|127\.0\.0\.1)$/.test(location.hostname)) window.__lobby = { found, door, get braking() { return braking; }, s3, car, cover, button, liftLid, state, look, dims, scan, eye, finish, setDoor, enter, start, input, keys };
     update(.016);
     raf = requestAnimationFrame(frame);
     return { ready: true, result };

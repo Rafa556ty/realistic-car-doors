@@ -43948,7 +43948,7 @@ function aE() {
             window.removeEventListener(`keydown`, n), window.removeEventListener(`keyup`, r)
         }
     }, [ze, k, ge, he]);
-    let Be = async mode => {
+    let devHook = /^(localhost|127\.0\.0\.1)$/.test(location.hostname) && (window.__dev = { carRef: w, engine: i, audio: a, launch: m => Be(m) }), Be = async mode => {
             const engine = i.current, surface = e.current;
             if (!engine || !surface || launchPending.current) return;
             launchPending.current = true;
