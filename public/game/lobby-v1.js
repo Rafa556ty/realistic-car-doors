@@ -22,7 +22,9 @@ const DOORS = {
     huayra: `gull`, valkyrie: `gull`
 };
 // Per-car corrections to the door search, only where a model needs them.
-const DOOR_TUNE = {};
+const DOOR_TUNE = {
+    "huracan-evo": { depth: .37 }
+};
 // Where the start button sits, as an offset from the driver's eyes.
 const START_SPOTS = {
     console: [.36, -.42, -.5], consoleLow: [.37, -.5, -.36], wheel: [-.07, -.33, -.4], wheelRight: [.08, -.33, -.4], dash: [.25, -.3, -.56]
@@ -333,28 +335,74 @@ function findDoorParts(s3, eye, dims, kind, tune = {}) {
     const zA = env.zmin - (tune.padFront ?? pad), zB = env.zmax + (tune.padRear ?? pad), yA = env.ymin - (tune.padLow ?? .04), yB = tune.roof ?? Infinity;
     const parts = [];
     let outer = -Infinity;
+    // Front and rear edge of the door at each height, from the shells that are wholly door.
+    const zR = new Float32Array(NY).fill(NaN), zF = new Float32Array(NY).fill(NaN);
     for (const item of items) {
-        const { mesh, local, root, idx, tris } = item, n = root.length;
-        const bad = new Uint8Array(n);
+        const { local, root } = item, n = root.length;
+        const count = new Uint32Array(n), over = new Uint32Array(n), deep = new Float32Array(n), within = item.within = new Uint32Array(n);
+        const bad = item.bad = new Uint8Array(n), cmin = item.cmin = new Float32Array(n).fill(Infinity), cmax = item.cmax = new Float32Array(n).fill(-Infinity);
         for (let i = 0; i < n; i++) {
-            const x = local[i * 3], y = local[i * 3 + 1], z = local[i * 3 + 2];
-            bad[root[i]] |= (z < zA || z > zB ? 1 : 0) | (y < yA || y > yB ? 2 : 0) | (x > limit(y) ? 4 : 0);
+            const x = local[i * 3], y = local[i * 3 + 1], z = local[i * 3 + 2], r = root[i];
+            bad[r] |= (z < zA || z > zB ? 1 : 0) | (y < yA || y > yB ? 2 : 0) | (x > limit(y) ? 4 : 0);
+            if (z < cmin[r]) cmin[r] = z;
+            if (z > cmax[r]) cmax[r] = z;
+            count[r]++;
+            if (z > zA + pad + .03 && z < zB - pad - .03 && y > env.ymin + .03 && y < yB && x <= limit(y)) within[r]++;
+            const past = x - limit(y);
+            if (past > 0) { over[r]++; if (past > deep[r]) deep[r] = past; }
         }
+        // A door card with an armrest or a pull that reaches a little further into the cabin is still the door.
+        item.count = count;
+        for (let r = 0; r < n; r++) if (bad[r] === 4 && over[r] < count[r] * .3 && deep[r] < (tune.reach ?? .1)) bad[r] = 0;
+        for (let i = 0; i < n; i++) if (!bad[root[i]]) {
+            const bin = clamp(Math.round((local[i * 3 + 1] - y0) / dy), 0, NY - 1), z = local[i * 3 + 2];
+            if (!(zR[bin] >= z)) zR[bin] = z;
+            if (!(zF[bin] <= z)) zF[bin] = z;
+        }
+    }
+    for (const arr of [zR, zF]) {
+        const known = [];
+        for (let i = 0; i < NY; i++) if (!Number.isNaN(arr[i])) known.push(i);
+        for (let i = 0; i < NY; i++) if (Number.isNaN(arr[i])) arr[i] = known.length ? arr[known.reduce((best, k) => Math.abs(k - i) < Math.abs(best - i) ? k : best)] : arr === zR ? env.zmax : env.zmin;
+    }
+    const xL = Float32Array.from({ length: NY }, (_, i) => limit(y0 + i * dy));
+    const edgeAt = (arr, y) => { const f = clamp((y - y0) / dy, 0, NY - 1.001), i = f | 0; return lerp(arr[i], arr[i + 1], f - i); };
+    for (const item of items) {
+        const { mesh, local, root, idx, tris, bad, cmin, cmax } = item, n = root.length;
         const door = [], rest = [];
+        let sp;
         for (let t = 0; t < tris; t++) {
-            const i0 = idx ? idx[t * 3] : t * 3, i1 = idx ? idx[t * 3 + 1] : t * 3 + 1, i2 = idx ? idx[t * 3 + 2] : t * 3 + 2;
-            (bad[root[i0]] ? rest : door).push(i0, i1, i2);
+            const i0 = idx ? idx[t * 3] : t * 3, i1 = idx ? idx[t * 3 + 1] : t * 3 + 1, i2 = idx ? idx[t * 3 + 2] : t * 3 + 2, r = root[i0];
+            if (!bad[r]) { door.push(i0, i1, i2); continue; }
+            // A strip that runs on past the door (window trim, belt line): cut it at the door's own edges.
+            if (bad[r] === 1 && !tune.noTrim && cmax[r] > env.zmin + .2 && cmin[r] < env.zmax - .2 && (sp ??= splitter(mesh.geometry, local, n))) {
+                let poly = sp.cut([i0, i1, i2], i => sp.Z(i) - edgeAt(zF, sp.Y(i)) + .006, rest);
+                if (poly.length > 2) poly = sp.cut(poly, i => edgeAt(zR, sp.Y(i)) + .006 - sp.Z(i), rest);
+                if (poly.length > 2) sp.fan(poly, door);
+                continue;
+            }
+            // A shell welded to the rest of the cabin (door card and dashboard in one piece): slice the door's share off it.
+            if (!tune.noSlice && within[r] >= Math.max(tune.sliceMin ?? 80, count[r] * (tune.sliceShare ?? .2)) && (sp ??= splitter(mesh.geometry, local, n))) {
+                let poly = sp.cut([i0, i1, i2], i => sp.Z(i) - edgeAt(zF, sp.Y(i)) - .012, rest);
+                if (poly.length > 2) poly = sp.cut(poly, i => edgeAt(zR, sp.Y(i)) - .012 - sp.Z(i), rest);
+                if (poly.length > 2) poly = sp.cut(poly, i => sp.Y(i) - env.ymin - .012, rest);
+                if (poly.length > 2 && yB < Infinity) poly = sp.cut(poly, i => yB - sp.Y(i), rest);
+                if (poly.length > 2) poly = sp.cut(poly, i => edgeAt(xL, sp.Y(i)) - sp.X(i), rest);
+                if (poly.length > 2) sp.fan(poly, door);
+                continue;
+            }
+            rest.push(i0, i1, i2);
         }
-        if (door.length) parts.push({ mesh, door, rest, attrs: null });
+        if (door.length) parts.push({ mesh, door, rest, attrs: sp ? sp.attrs() : null });
         if (tune.debug) {
             const boxes = new Map;
-            for (let i = 0; i < n; i++) if (bad[root[i]] === 1) {
+            for (let i = 0; i < n; i++) if (bad[root[i]] && cmax[root[i]] > env.zmin + .2 && cmin[root[i]] < env.zmax - .2 && local[i * 3] < limit(local[i * 3 + 1]) + .1) {
                 let b = boxes.get(root[i]);
-                if (!b) boxes.set(root[i], b = [9, 9, 9, -9, -9, -9, 0]);
+                if (!b) boxes.set(root[i], b = [9, 9, 9, -9, -9, -9, 0, bad[root[i]], within[root[i]], item.count[root[i]]]);
                 for (let k = 0; k < 3; k++) b[k] = Math.min(b[k], local[i * 3 + k]), b[k + 3] = Math.max(b[k + 3], local[i * 3 + k]);
                 b[6]++;
             }
-            for (const b of boxes.values()) if (b[5] > env.zmin + .2 && b[2] < env.zmax - .2) (tune.debug.strips ??= []).push([mesh.name.slice(-28), ...b.map(x => Math.round(x * 100) / 100)]);
+            for (const b of boxes.values()) if (b[6] > 40) (tune.debug.strips ??= []).push([(mesh.material.name || mesh.name).slice(-22), ...b.map(x => Math.round(x * 100) / 100)]);
         }
     }
     // Outer face of the skin at its leading edge: where the hinge sits.
@@ -364,6 +412,51 @@ function findDoorParts(s3, eye, dims, kind, tune = {}) {
     }
     env.hingeX = -(outer > 0 ? outer : dims.body) + .03;
     return { parts, env, skins: skins.length };
+}
+
+// Splits triangles along a surface, blending every vertex attribute at the new points.
+function splitter(geo, local, n) {
+    const names = Object.keys(geo.attributes), src = names.map(k => geo.attributes[k]);
+    if (!src.every(at => at.array && !at.isInterleavedBufferAttribute) || Object.keys(geo.morphAttributes ?? {}).length) return null;
+    const extra = names.map(() => []), added = [];
+    const P = (i, c) => i < n ? local[i * 3 + c] : added[(i - n) * 3 + c];
+    const mix = (p, q, t) => {
+        for (let k = 0; k < src.length; k++) {
+            const size = src[k].itemSize, arr = src[k].array, ex = extra[k];
+            for (let c = 0; c < size; c++) {
+                const va = p < n ? arr[p * size + c] : ex[(p - n) * size + c], vb = q < n ? arr[q * size + c] : ex[(q - n) * size + c];
+                ex.push(va + (vb - va) * t);
+            }
+        }
+        added.push(P(p, 0) + (P(q, 0) - P(p, 0)) * t, P(p, 1) + (P(q, 1) - P(p, 1)) * t, P(p, 2) + (P(q, 2) - P(p, 2)) * t);
+        return n + added.length / 3 - 1;
+    };
+    const fan = (poly, into) => { for (let i = 1; i < poly.length - 1; i++) into.push(poly[0], poly[i], poly[i + 1]); };
+    return {
+        X: i => P(i, 0), Y: i => P(i, 1), Z: i => P(i, 2), fan,
+        // Keeps the part of the polygon where dist >= 0; the other part goes to `rest`.
+        cut(poly, dist, rest) {
+            const inn = [], out = [];
+            let prev = poly[poly.length - 1], dp = dist(prev);
+            for (const cur of poly) {
+                const dc = dist(cur);
+                if ((dp >= 0) !== (dc >= 0)) { const made = mix(prev, cur, dp / (dp - dc)); inn.push(made), out.push(made); }
+                (dc >= 0 ? inn : out).push(cur), prev = cur, dp = dc;
+            }
+            fan(out, rest);
+            return inn;
+        },
+        attrs() {
+            if (!added.length) return null;
+            const attrs = {};
+            names.forEach((name, k) => {
+                const at = src[k], arr = new at.array.constructor(at.array.length + extra[k].length);
+                arr.set(at.array), arr.set(extra[k], at.array.length);
+                attrs[name] = new at.constructor(arr, at.itemSize, at.normalized);
+            });
+            return attrs;
+        }
+    };
 }
 
 function subGeometry(source, indices, attrs) {
