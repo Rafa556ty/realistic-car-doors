@@ -23,7 +23,8 @@ const DOORS = {
 };
 // Per-car corrections to the door search, only where a model needs them.
 const DOOR_TUNE = {
-    "huracan-evo": { depth: .37 }
+    "huracan-evo": { depth: .37 },
+    revuelto: { depth: .44 }
 };
 // Where the start button sits, as an offset from the driver's eyes.
 const START_SPOTS = {
@@ -251,6 +252,7 @@ function findDoorParts(s3, eye, dims, kind, tune = {}) {
     car.traverse(obj => {
         if (!obj.isMesh || obj.isInstancedMesh || obj.isSkinnedMesh || skip.has(obj) || Array.isArray(obj.material) || (!obj.visible && !obj.userData.cabinOnly) || !obj.geometry?.attributes?.position) return;
         if (!obj.material?.isMeshStandardMaterial || obj.material.depthWrite === false && !obj.material.transparent) return;
+        if (/belt|seat/i.test(obj.material.name + obj.name)) return;   // belts and seats stay in the car
         const geo = obj.geometry;
         if (!geo.boundingBox) geo.computeBoundingBox();
         box.copy(geo.boundingBox).applyMatrix4(m.multiplyMatrices(inv, obj.matrixWorld));
@@ -368,7 +370,7 @@ function findDoorParts(s3, eye, dims, kind, tune = {}) {
     const xL = Float32Array.from({ length: NY }, (_, i) => limit(y0 + i * dy));
     const edgeAt = (arr, y) => { const f = clamp((y - y0) / dy, 0, NY - 1.001), i = f | 0; return lerp(arr[i], arr[i + 1], f - i); };
     for (const item of items) {
-        const { mesh, local, root, idx, tris, bad, cmin, cmax } = item, n = root.length;
+        const { mesh, local, root, idx, tris, bad, cmin, cmax, within, count } = item, n = root.length;
         const door = [], rest = [];
         let sp;
         for (let t = 0; t < tris; t++) {
